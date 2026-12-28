@@ -1,4 +1,4 @@
-"""Traduce el estado del Switch 2 Pro Controller a un control de Xbox 360 virtual (ViGEmBus)."""
+"""Traduce el estado de un control a un control de Xbox 360 virtual (ViGEmBus)."""
 from __future__ import annotations
 
 import math
@@ -6,11 +6,12 @@ import threading
 
 import vgamepad as vg
 
-from switch2_pro import ControlError, Estado, Switch2Pro
+from control import Control, ControlError, Estado
+from perfiles import Perfil
 
 XB = vg.XUSB_BUTTON
 
-# Botones de Nintendo -> Xbox que no dependen de la distribución A/B/X/Y
+# Botones que no dependen de la distribución A/B/X/Y
 MAPA_COMUN = {
     "L": XB.XUSB_GAMEPAD_LEFT_SHOULDER,
     "R": XB.XUSB_GAMEPAD_RIGHT_SHOULDER,
@@ -46,18 +47,19 @@ MAPA_LETRA = {
 }
 
 ZONA_MUERTA = 0.06
-RANGO_INICIAL = 1300  # se amplía solo al mover los sticks hasta el tope
+RANGO_INICIAL = 0.32    # se amplía solo al mover los sticks hasta el tope
+UMBRAL_GATILLO = 0.10   # por debajo de esto, el gatillo cuenta como suelto
 
 
-class Eje:
-    """Normaliza un eje de 12 bits a -1..1 con autocalibración del rango."""
+class Calibrador:
+    """Lleva un eje de 0..1 crudo a -1..1, aprendiendo su centro y su recorrido."""
 
-    def __init__(self, centro: int) -> None:
-        self.centro = centro if abs(centro - 2048) < 400 else 2048
+    def __init__(self, centro: float) -> None:
+        self.centro = centro if abs(centro - 0.5) < 0.15 else 0.5
         self.pos = RANGO_INICIAL
         self.neg = RANGO_INICIAL
 
-    def __call__(self, valor: int) -> float:
+    def __call__(self, valor: float) -> float:
         d = valor - self.centro
         if d >= 0:
             self.pos = max(self.pos, d)
@@ -74,8 +76,15 @@ def _zona_muerta(x: float, y: float) -> tuple[float, float]:
     return x * escala, y * escala
 
 
+def _gatillo(v: float) -> int:
+    if v <= UMBRAL_GATILLO:
+        return 0
+    return int(255 * min(1.0, (v - UMBRAL_GATILLO) / (1 - UMBRAL_GATILLO)))
+
+
 class Traductor:
-    def __init__(self) -> None:
+    def __init__(self, perfil: Perfil | None = None) -> None:
+        self.perfil = perfil
         self.por_posicion = True
         self.estado_texto = "Inactivo"
         self.error = False
@@ -92,6 +101,10 @@ class Traductor:
 
     def activar(self) -> None:
         if self.activo:
+            return
+        if self.perfil is None:
+            self.error = True
+            self.estado_texto = "Elige un control arriba, o pulsa «Configurar control»."
             return
         self._parar.clear()
         self.error = False
@@ -139,7 +152,10 @@ class Traductor:
             del pad  # desconecta el control virtual
 
     def _sesion(self, pad: vg.VX360Gamepad) -> None:
-        control = Switch2Pro()
+        perfil = self.perfil
+        if perfil is None:
+            return
+        control = Control(perfil)
         try:
             primero = control.abrir()
         except (ControlError, OSError) as e:
@@ -147,10 +163,11 @@ class Traductor:
             self.estado_texto = f"Esperando control... {e}"
             return
 
-        ejes = [Eje(primero.lx), Eje(primero.ly), Eje(primero.rx), Eje(primero.ry)]
+        ejes = [Calibrador(primero.lx), Calibrador(primero.ly),
+                Calibrador(primero.rx), Calibrador(primero.ry)]
         self.conectado = True
         self.error = False
-        self.estado_texto = "ACTIVO: tu Pro Controller 2 ahora es un control de Xbox"
+        self.estado_texto = f"ACTIVO: «{perfil.nombre}» ahora es un control de Xbox"
         try:
             estado: Estado | None = primero
             while not self._parar.is_set():
@@ -166,7 +183,7 @@ class Traductor:
             pad.reset()
             pad.update()
 
-    def _enviar(self, pad: vg.VX360Gamepad, e: Estado, ejes: list[Eje]) -> None:
+    def _enviar(self, pad: vg.VX360Gamepad, e: Estado, ejes: list[Calibrador]) -> None:
         self.ultimo = e
         mapa_abxy = MAPA_POSICION if self.por_posicion else MAPA_LETRA
         mascara = 0
@@ -175,8 +192,8 @@ class Traductor:
             if boton is not None:
                 mascara |= int(boton)
         pad.report.wButtons = mascara
-        pad.left_trigger(255 if "ZL" in e.botones else 0)
-        pad.right_trigger(255 if "ZR" in e.botones else 0)
+        pad.left_trigger(_gatillo(e.zl))
+        pad.right_trigger(_gatillo(e.zr))
         lx, ly = _zona_muerta(ejes[0](e.lx), ejes[1](e.ly))
         rx, ry = _zona_muerta(ejes[2](e.rx), ejes[3](e.ry))
         pad.left_joystick_float(lx, ly)
